@@ -1,9 +1,9 @@
 {
-  "ts": "2026-11-29T00:25:58Z",
+  "ts": "2026-11-29T05:15:59Z",
   "live_enabled": false,
-  "last_done": "Z",
+  "last_done": "BL",
   "next": null,
   "claim": null,
   "cadence_minutes": 30,
-  "note": "All tasks in docs/loop/state.json are done (last Z: Sentinel stale-book alarm). Queue empty. No claim. live_enabled remains false. Later work (CO/CP etc.) merged via dev→main PRs; state.json on main not yet extended. No live gate."
+  "note": "All tasks in docs/loop/state.json are done (last BL: WS recorder telemetry). Queue empty. No claim. live_enabled remains false. No live gate."
 }
