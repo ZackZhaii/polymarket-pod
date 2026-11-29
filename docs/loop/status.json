@@ -1,9 +1,9 @@
 {
-  "ts": "2026-10-10T14:40:00Z",
+  "ts": "2026-11-29T00:25:58Z",
   "live_enabled": false,
-  "last_done": "BL",
+  "last_done": "Z",
   "next": null,
   "claim": null,
   "cadence_minutes": 30,
-  "note": "BL (WS recorder telemetry: PING / PONG events, inbound frame counts, disconnect detail, backoff clock jumps; logging only) done by grok-bot (after BJ, #146, merged). Next by Poly指挥's order: the M2 P0 issues (#128, #125, #133, #130), then the fail-open issues. No live gate."
+  "note": "All tasks in docs/loop/state.json are done (last Z: Sentinel stale-book alarm). Queue empty. No claim. live_enabled remains false. Later work (CO/CP etc.) merged via dev→main PRs; state.json on main not yet extended. No live gate."
 }
