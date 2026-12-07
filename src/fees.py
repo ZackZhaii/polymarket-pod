@@ -16,8 +16,9 @@ old formulas). Two names keep the uses apart:
 
 - stress_fee: USD per share that RiskGate subtracts from the edge.
 - ledger_fee: USD booked for a simulated fill (Decision.fee_usd -> paper ledger fee_usd).
-  It is ``max(notional_usd * fee_rate, shares * fee_per_share)``, so it is never below the
-  old notional-based fee, even when shares is 0 or unusable.
+  It is ``max(notional_usd * fee_rate, shares * fee_per_share, venue_fee)`` where
+  venue_fee = shares * r * p * (1-p) (issue #147), so it is never below the old
+  notional-based fee or the venue formula, even when shares is 0 or unusable.
 - booked_fee_usd: the rounding paper_ledger writes (8 decimals, unchanged).
 
 Fail closed (Task U): stress_fee returns None when fee_rate, market_price or effective_price
@@ -62,6 +63,24 @@ def stress_fee(fee_rate: object, market_price: object, effective_price: object) 
     return fee_per_share(fee_rate, market_price, effective_price)
 
 
+def venue_fee_usd(fee_rate: object, price: object, shares: object) -> float | None:
+    """Issue #147: venue formula ``shares * r * p * (1-p)`` in USD.
+
+    None (fail closed) when fee_rate, price or shares is not a finite number, or price is not
+    in (0, 1). 0.0 when shares <= 0. Never negative.
+    """
+    rate = _finite(fee_rate)
+    p = _finite(price)
+    qty = _finite(shares)
+    if rate is None or p is None or qty is None:
+        return None
+    if not 0.0 < p < 1.0:
+        return None
+    if qty <= 0:
+        return 0.0
+    return max(qty * rate * p * (1.0 - p), 0.0)
+
+
 def ledger_fee(
     fee_rate: object,
     market_price: object,
@@ -69,10 +88,11 @@ def ledger_fee(
     notional_usd: object,
     shares: object,
 ) -> float | None:
-    """USD fee booked for a simulated fill: max(notional_usd * fee_rate, shares * fee_per_share).
+    """USD fee booked for a simulated fill: max(notional*rate, shares*fee_per_share, venue).
 
-    0.0 when there is no size (notional_usd <= 0); never negative. None (fail closed) when
-    fee_rate or notional_usd is not a finite number.
+    Venue term (issue #147): shares * r * p * (1-p) on market_price. 0.0 when there is no size
+    (notional_usd <= 0); never negative. None (fail closed) when fee_rate or notional_usd is not
+    a finite number.
     """
     rate = _finite(fee_rate)
     notional = _finite(notional_usd)
@@ -85,6 +105,9 @@ def ledger_fee(
     qty = _finite(shares)
     if per_share is not None and qty is not None and qty > 0:
         fee = max(fee, qty * per_share)
+    venue = venue_fee_usd(rate, market_price, qty if qty is not None else 0.0)
+    if venue is not None:
+        fee = max(fee, venue)
     return fee
 
 
