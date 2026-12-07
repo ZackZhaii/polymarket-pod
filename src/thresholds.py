@@ -67,6 +67,9 @@ ENDGAME_WINDOW_HOURS = 48.0
 # intent builder (Task AO), the paper_ledger CLI default and self-check and the e2e fixtures all used
 # before Task AT; no value moved.
 ASSUMED_SLIPPAGE = 0.005
+# Issue #147: stricter age for a pre-commit /book re-read (code constant only; M2-pending).
+# Must stay < MAX_BOOK_AGE_S. Not in config/risk.toml.
+FILL_BOOK_MAX_AGE_S = 30.0
 # Task H: SportsDevig's assumed slippage before an edge counts. Alias of ASSUMED_SLIPPAGE (Task AT).
 SPORTS_DEVIG_ASSUMED_SLIPPAGE = ASSUMED_SLIPPAGE
 # Task P: a leg with at most this many open shares counts as closed.
@@ -495,6 +498,8 @@ def consistency_problems() -> list[str]:
         problems.append("INTENT_ASSUMED_SLIPPAGE must satisfy 0 <= INTENT_ASSUMED_SLIPPAGE < 1")
     if not 0.0 < INTENT_SHARE_STEP <= 1.0:
         problems.append("INTENT_SHARE_STEP must satisfy 0 < INTENT_SHARE_STEP <= 1")
+    if not 0.0 < FILL_BOOK_MAX_AGE_S <= MAX_BOOK_AGE_S:
+        problems.append("FILL_BOOK_MAX_AGE_S must satisfy 0 < FILL_BOOK_MAX_AGE_S <= MAX_BOOK_AGE_S")
     if not 0.0 < INTENT_TTL_S <= MAX_BOOK_AGE_S:
         problems.append("INTENT_TTL_S must satisfy 0 < INTENT_TTL_S <= MAX_BOOK_AGE_S")
     if not (MAX_SIGNAL_AGE_NEWS_S > 0.0 and MAX_SIGNAL_AGE_SPORTS_DEVIG_S > 0.0

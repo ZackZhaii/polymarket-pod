@@ -126,6 +126,9 @@ class Intent:
     # .min_order_size). Required: None, or anything but a finite number >= 0, vetoes missing_min_order_size.
     # RiskGate re-checks it on the final booked shares (D3), after every shrink.
     min_order_size: float | None = None
+    # Issue #147: True when this paper fill is a maker fill not yet confirmed by the venue. RiskGate does
+    # not read it; paper_ledger books venue fees with fee_basis="assumed_maker_pays" until confirmed.
+    maker_fill: bool = False
 
 
 @dataclass
