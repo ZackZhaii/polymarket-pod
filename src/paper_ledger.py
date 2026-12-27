@@ -52,11 +52,16 @@ from src.podlib import (  # noqa: E402
 )
 from src import calibration_ids  # noqa: E402 - Task AX (M3 step 2)
 from src import category  # noqa: E402 - issue #131: category buckets on the fill
-from src.book_staleness import latest_by_time, parse_book_ts  # noqa: E402
+from src.book_staleness import book_age_problem, latest_by_time, parse_book_ts  # noqa: E402
 from src.fees import booked_fee_usd, ledger_fee  # noqa: E402 - Task AE: one fee module
 from src import ledger_store  # noqa: E402 - Task AF: ledger integrity
 from src import sentinel  # noqa: E402 - Task AL: ledger halts and invalid_risk_state are global halts
-from src.thresholds import ASSUMED_SLIPPAGE  # noqa: E402 - Task AT: the one assumed slippage
+from src.thresholds import (  # noqa: E402 - Task AT / issue #147
+    ASSUMED_SLIPPAGE,
+    FILL_BOOK_MAX_AGE_S,
+    INTENT_SHARE_STEP,
+)
+from src import intent_builder as _intent_builder  # noqa: E402 - issue #147 CLI VWAP walk
 from src.ledger_store import (  # noqa: E402,F401 - Task AF: moved here, re-exported unchanged
     LEDGER_NUMBER_FIELDS,
     LedgerIntegrityError,
@@ -690,10 +695,70 @@ def _commit_lock() -> Any:
     return lock
 
 
-def commit_if_allowed(intent: Intent, cfg: dict[str, Any], *, unique_decision_id: bool = False) -> dict[str, Any]:
+def _refetch_book_problems(
+    intent: Intent,
+    book_getter,
+    *,
+    now: str | None = None,
+) -> list[str]:
+    """Issue #147: optional pre-commit read-only /book check (injectable; default None = skip).
+
+    Socket tripwire belongs in tests: this helper never opens a network connection itself.
+    Refuses when the fresh book is older than FILL_BOOK_MAX_AGE_S, or the best ask has moved
+    above intent.market_price + ASSUMED_SLIPPAGE.
+    """
+    if book_getter is None:
+        return []
+    token = str(intent.token_id or "").strip()
+    raw = book_getter(token) if token else book_getter(str(intent.market or ""))
+    if not isinstance(raw, dict):
+        return ["fill_book_unreadable"]
+    book_ts = raw.get("book_ts") or raw.get("timestamp") or raw.get("ts")
+    # book_age_problem accepts an aware datetime (or None). Prefer parse(utc_now()) so tests can
+    # monkeypatch paper_ledger.utc_now without opening a real clock path.
+    if now is None:
+        current = parse_book_ts(utc_now())
+    elif isinstance(now, datetime):
+        current = now
+    else:
+        current = parse_book_ts(now)
+    age_problem = book_age_problem(book_ts, current, FILL_BOOK_MAX_AGE_S)
+    if age_problem is not None:
+        # Map generic stale_book onto the fill-path reason while keeping missing/invalid/future.
+        return [age_problem if age_problem != "stale_book" else "fill_book_stale"]
+    best = raw.get("best_ask")
+    asks = raw.get("asks")
+    if best is None and isinstance(asks, (list, tuple)) and asks:
+        try:
+            best = float(asks[0][0])
+        except (TypeError, ValueError, IndexError):
+            best = None
+    try:
+        best_f = float(best) if best is not None else None
+    except (TypeError, ValueError):
+        best_f = None
+    if best_f is None or not (0.0 < best_f < 1.0):
+        return ["fill_book_unreadable"]
+    ceiling = float(intent.market_price) + float(ASSUMED_SLIPPAGE)
+    if best_f > ceiling:
+        return ["fill_book_moved"]
+    return []
+
+
+def commit_if_allowed(
+    intent: Intent,
+    cfg: dict[str, Any],
+    *,
+    unique_decision_id: bool = False,
+    book_getter=None,
+) -> dict[str, Any]:
     """Task DD (#237, Codex P1): the whole load_state -> RiskGate -> book path runs under one cross-process
     mutex on ``<PAPER_PATH>.commit.lock``, so two interleaved commits (e.g. YES and NO of one market) cannot both read
-    a state without the other's fill. A mutex that cannot be taken refuses the order (fail closed)."""
+    a state without the other's fill. A mutex that cannot be taken refuses the order (fail closed).
+
+    Issue #147: optional ``book_getter`` is a read-only injectable /book fetch used inside the lock
+    before RiskGate; None keeps the offline path unchanged (no network).
+    """
     lock = _commit_lock()
     if not lock.acquire(timeout_s=COMMIT_LOCK_TIMEOUT_S):
         summary = {"forecast_id": intent.forecast_id, "strategy": intent.strategy,
@@ -703,12 +768,18 @@ def commit_if_allowed(intent: Intent, cfg: dict[str, Any], *, unique_decision_id
         bus("RiskGate", "Executor", "veto", intent.market, summary)
         return {"allow": False, "decision": summary}
     try:
-        return _commit_locked(intent, cfg, unique_decision_id=unique_decision_id)
+        return _commit_locked(intent, cfg, unique_decision_id=unique_decision_id, book_getter=book_getter)
     finally:
         lock.release()
 
 
-def _commit_locked(intent: Intent, cfg: dict[str, Any], *, unique_decision_id: bool = False) -> dict[str, Any]:
+def _commit_locked(
+    intent: Intent,
+    cfg: dict[str, Any],
+    *,
+    unique_decision_id: bool = False,
+    book_getter=None,
+) -> dict[str, Any]:
     """Ask RiskGate. Append a paper fill only when the same call allows it.
 
     Task AF: the fill gets a fill_id and the post-fill cash / leg state, and is written atomically
@@ -732,6 +803,20 @@ def _commit_locked(intent: Intent, cfg: dict[str, Any], *, unique_decision_id: b
                       extra={"ledger_problems": problems, "strategy": intent.strategy, "token_id": intent.token_id})
         return {"allow": False, "decision": summary, "halted": True, "halt_reason": "invalid_risk_state",
                 "ledger_problems": problems}
+    # Issue #147: optional injectable /book re-read before RiskGate (offline when book_getter is None).
+    refetch_reasons = _refetch_book_problems(intent, book_getter)
+    if refetch_reasons:
+        summary = {
+            "forecast_id": intent.forecast_id,
+            "strategy": intent.strategy,
+            "reasons": list(refetch_reasons),
+            "hypothetical": intent.hypothetical,
+            "risk_decision": "veto",
+            "decision": "veto",
+            "note": DIRECTIONAL,
+        }
+        bus("RiskGate", "Executor", "veto", intent.market, summary)
+        return {"allow": False, "decision": summary}
     state = load_state(intent.market, intent.token_id)
     decision = evaluate(intent, cfg, state)
     summary = _decision_payload(intent, decision)
@@ -814,6 +899,9 @@ def _commit_locked(intent: Intent, cfg: dict[str, Any], *, unique_decision_id: b
         "risk_decision": "allow",
         "note": f"{DIRECTIONAL} {intent.note}".strip(),
     }
+    # Issue #147: maker fills pay the venue fee until confirmed; tag the conservative assumption.
+    if getattr(intent, "maker_fill", False):
+        fill["fee_basis"] = "assumed_maker_pays"
     # Task AX (M3 step 2): identity fields, then the join check. A fill that cannot be joined is still
     # booked (RiskGate already decided; nothing here changes that) but says why in calibration_problems.
     fill.update(identity_fields(intent))
@@ -1153,25 +1241,146 @@ def realistic_no_edge(cfg: dict[str, Any]) -> dict[str, Any] | None:
     return result
 
 
-def run_cli_intent(args: argparse.Namespace, cfg: dict[str, Any]) -> dict[str, Any]:
-    """Issue #210 / #147 (Task DZ, Poly风控 6178561328 / Codex P1 6178323003): the operator CLI carries no
-    ask levels or depth evidence, so it always refuses with missing_book_levels before RiskGate (tighten-only).
-    No args.asks escape hatch: True, strings, zero depth or NaN must never reach commit. The early veto is
-    written to the bus like any RiskGate veto. Nothing is booked."""
+def _validated_book_levels(raw: object) -> list[tuple[float, float]] | None:
+    """Issue #147: accept only a sequence of finite (0 < price < 1, size > 0) ascending levels.
+
+    Anything else (including the unsafe ``args.asks`` shapes) is None — caller refuses.
+    """
+    if raw is None or isinstance(raw, (bool, str, bytes, int, float)):
+        return None
+    try:
+        levels_in = list(raw)  # type: ignore[arg-type]
+    except TypeError:
+        return None
+    out: list[tuple[float, float]] = []
+    for level in levels_in:
+        try:
+            price, size = level
+        except (TypeError, ValueError):
+            return None
+        try:
+            price_f = float(price)
+            size_f = float(size)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(price_f) or not math.isfinite(size_f):
+            return None
+        if not 0.0 < price_f < 1.0 or size_f <= 0:
+            return None
+        if out and price_f < out[-1][0]:
+            return None
+        out.append((price_f, size_f))
+    return out or None
+
+
+def run_cli_intent(args: argparse.Namespace, cfg: dict[str, Any], *, book_getter=None) -> dict[str, Any]:
+    """Issue #210 / #147: operator CLI tighten-only.
+
+    - ``args.asks`` is never depth evidence (PR #336 P1): ignored; cannot reach commit.
+    - Validated ``args.book_levels`` (sequence of (price, size)) enables VWAP booking:
+      market_price = max(VWAP, best_ask); shares floored to INTENT_SHARE_STEP; below
+      min_order_size refuses. Incomplete depth refuses ``insufficient_depth``.
+    - Missing fee_rate -> ``missing_fee_data``. Missing/invalid levels -> ``missing_book_levels``.
+    """
     reasons: list[str] = []
     if getattr(args, "fee_rate", None) is None:
         reasons.append("missing_fee_data")
-    reasons.append("missing_book_levels")
-    summary = {
-        "strategy": getattr(args, "strategy", None) or "",
-        "reasons": reasons,
-        "hypothetical": False,
-        "risk_decision": "veto",
-        "decision": "veto",
-        "note": "Operator CLI refused: fee-rate and book depth/levels required (#210).",
-    }
-    bus("RiskGate", "Executor", "veto", str(getattr(args, "market", None) or ""), summary)
-    return {"allow": False, "decision": summary}
+
+    # PR #336 / #210: the asks escape hatch stays closed even when plausible.
+    levels = _validated_book_levels(getattr(args, "book_levels", None))
+    if levels is None:
+        reasons.append("missing_book_levels")
+        summary = {
+            "strategy": getattr(args, "strategy", None) or "",
+            "reasons": reasons,
+            "hypothetical": False,
+            "risk_decision": "veto",
+            "decision": "veto",
+            "note": "Operator CLI refused: fee-rate and book depth/levels required (#210).",
+        }
+        bus("RiskGate", "Executor", "veto", str(getattr(args, "market", None) or ""), summary)
+        return {"allow": False, "decision": summary}
+
+    if reasons:
+        summary = {
+            "strategy": getattr(args, "strategy", None) or "",
+            "reasons": reasons,
+            "hypothetical": False,
+            "risk_decision": "veto",
+            "decision": "veto",
+            "note": "Operator CLI refused: fee-rate and book depth/levels required (#210).",
+        }
+        bus("RiskGate", "Executor", "veto", str(getattr(args, "market", None) or ""), summary)
+        return {"allow": False, "decision": summary}
+
+    # Depth / VWAP for a 1% clip probe (same cap RiskGate books against).
+    probe_usd = 0.01 * float(PAPER_EQUITY_USD)
+    walk = _intent_builder.walk_asks(levels, probe_usd)
+    if not walk.valid:
+        reasons.append("invalid_book_levels")
+    elif not walk.complete:
+        reasons.append("insufficient_depth")
+    if reasons:
+        summary = {
+            "strategy": getattr(args, "strategy", None) or "",
+            "reasons": reasons,
+            "hypothetical": False,
+            "risk_decision": "veto",
+            "decision": "veto",
+            "note": "Operator CLI refused: book depth/levels unusable (#147).",
+        }
+        bus("RiskGate", "Executor", "veto", str(getattr(args, "market", None) or ""), summary)
+        return {"allow": False, "decision": summary}
+
+    best = levels[0][0]
+    vwap = float(walk.avg_price)
+    market_price = max(vwap, best)
+    # Shares: floor notional/price to INTENT_SHARE_STEP (RiskGate may shrink further).
+    raw_shares = probe_usd / market_price if market_price > 0 else 0.0
+    shares = math.floor(raw_shares / INTENT_SHARE_STEP + 1e-9) * INTENT_SHARE_STEP
+    shares = round(shares, 10)
+    min_order = getattr(args, "min_order_size", None)
+    try:
+        min_order_f = float(min_order) if min_order is not None else None
+    except (TypeError, ValueError):
+        min_order_f = None
+    if min_order_f is not None and math.isfinite(min_order_f) and shares > 0 and shares < min_order_f:
+        summary = {
+            "strategy": getattr(args, "strategy", None) or "",
+            "reasons": ["size_below_min_order"],
+            "hypothetical": False,
+            "risk_decision": "veto",
+            "decision": "veto",
+            "note": "Operator CLI refused: shares below orderMinSize (#147).",
+        }
+        bus("RiskGate", "Executor", "veto", str(getattr(args, "market", None) or ""), summary)
+        return {"allow": False, "decision": summary}
+
+    tags_raw = getattr(args, "tags", None) or ""
+    tags = tuple(t.strip() for t in str(tags_raw).split(",") if t.strip()) or None
+    intent = Intent(
+        strategy=getattr(args, "strategy", None) or "",
+        market=getattr(args, "market", None) or "",
+        side=getattr(args, "side", None) or "buy",
+        model_prob=float(args.model_prob),
+        market_price=market_price,
+        assumed_slippage=float(args.slippage) if getattr(args, "slippage", None) is not None else ASSUMED_SLIPPAGE,
+        fee_rate=float(args.fee_rate),
+        liquidity_usd=getattr(args, "liquidity", None),
+        spread=getattr(args, "spread", None),
+        token_id=getattr(args, "token_id", None) or "",
+        hypothetical=False,
+        book_ts=getattr(args, "book_ts", None),
+        note=(getattr(args, "note", None) or "Operator paper intent. Not a promise of profit."),
+        fill_context=calibration_ids.FILL_CONTEXT_OPERATOR_CLI,
+        tags=tags,
+        min_order_size=min_order_f,
+        shares=shares if shares > 0 else None,
+        limit_price=float(walk.worst_price) if walk.worst_price == walk.worst_price else None,
+        best_ask=best,
+        maker_fill=bool(getattr(args, "maker_fill", False)),
+    )
+    return commit_if_allowed(intent, cfg, book_getter=book_getter)
 
 
 def slippage_arg(text: str) -> float:

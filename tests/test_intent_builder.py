@@ -159,6 +159,7 @@ def test_to_risk_intent_matches_the_harness_shape():
         # Task CE (#119): fee provenance, set by the M2 runner after building; None from to_risk_intent.
         "fee_source": None, "fee_gamma_fetched_at": None, "fee_schedule_sha": None,
         "min_order_size": 5.0,  # issue #226: the chosen book's minimum, re-checked on RiskGate's final shares
+            "maker_fill": False,  # issue #147: taker/paper book fills are not maker fills
     }
     assert intent.kelly_fraction_used == oi.kelly_fraction and intent.best_ask == oi.best_ask
     assert intent.kelly_frac_raw == pytest.approx(0.055 / (1 - 0.415))

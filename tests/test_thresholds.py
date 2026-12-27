@@ -38,6 +38,7 @@ EXPECTED = {
     "SPORTS_DEVIG_ASSUMED_SLIPPAGE": 0.005,
     # Task AT: the one assumed slippage; SPORTS_DEVIG_/INTENT_ASSUMED_SLIPPAGE are aliases of it.
     "ASSUMED_SLIPPAGE": 0.005,
+    "FILL_BOOK_MAX_AGE_S": 30.0,  # Issue #147: pre-commit /book age (M2 pending)
     "LEDGER_OPEN_EPS": 1e-9,
     "REFLECTOR_MAX_PER_UTC_DAY": 3,
     # Task AG: new WebSocket recorder timing (not moved from anywhere; first values).
@@ -207,7 +208,7 @@ REEXPORTS = {
     "resolutions.RESOLUTION_HOLD_HOURS": "RESOLUTION_HOLD_HOURS",
 }
 
-M2_PENDING = {"MAX_BOOK_AGE_S", "DAY_START_MAX_LAG_S", "MIN_EDGE", "SENTINEL_STALE_S", "SENTINEL_STALE_CONSECUTIVE", "WASH_WINDOW_S",
+M2_PENDING = {"MAX_BOOK_AGE_S", "FILL_BOOK_MAX_AGE_S", "DAY_START_MAX_LAG_S", "MIN_EDGE", "SENTINEL_STALE_S", "SENTINEL_STALE_CONSECUTIVE", "WASH_WINDOW_S",
               "PAIR_CROSS_TOLERANCE",  # Task CG (#145)
               "MIN_HOURS_TO_EXPIRY", "WS_ROW_REFRESH_S",
               # Task AI: the M1 acceptance criteria (conservative first values for the user at M2).
@@ -468,6 +469,8 @@ def test_relations_hold():
         ("INTENT_TTL_S = 60.0", "INTENT_TTL_S = 0.0"),
         ("INTENT_SHARE_STEP = 0.01", "INTENT_SHARE_STEP = 0.0"),
         ("ASSUMED_SLIPPAGE = 0.005", "ASSUMED_SLIPPAGE = -0.005"),
+        ("FILL_BOOK_MAX_AGE_S = 30.0", "FILL_BOOK_MAX_AGE_S = 0.0"),
+        ("FILL_BOOK_MAX_AGE_S = 30.0", "FILL_BOOK_MAX_AGE_S = 121.0"),
         ("ASSUMED_SLIPPAGE = 0.005", "ASSUMED_SLIPPAGE = 1.0"),
         ("INTENT_ASSUMED_SLIPPAGE = ASSUMED_SLIPPAGE", "INTENT_ASSUMED_SLIPPAGE = 0.004"),
         ("SPORTS_DEVIG_ASSUMED_SLIPPAGE = ASSUMED_SLIPPAGE", "SPORTS_DEVIG_ASSUMED_SLIPPAGE = 0.004"),
