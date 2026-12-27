@@ -2203,6 +2203,7 @@ Status: done. FE/#362-R1 only accepted and integrated via PR470; same-read parse
 Status: todo (implementation/P1 candidate reviewed; overall FH acceptance and integration remain open). The 2026-11-18 DSH branch release is preserved below as a historical candidate receipt, not accepted task completion. Owner authorized priority registration before FF on 2026-11-13 JST. FF remains unchanged. `m2_runner._settle_tick` -> `paper_ledger.apply_settlements` now runs read -> plan -> book under `<PAPER_PATH>.commit.lock` (the same `_commit_lock()` as `commit_if_allowed`), so no settlement row lands between another process's RiskGate check and its book.
 
 - Inside the lock: the ledger, resolutions and settlement-blocking market halts are read again (the caller's `skip_markets` can only add markets); the runner's clock is read again (same UTC day restamps max(now, clock); a later UTC day defers with `settlement_deferred_day_boundary`).
+- Owner decision A (2026-12-28 JST, #347): if a required settlement clock read is unusable at lock entry or before a write (including a replace retry), keep committed rows and defer the remaining rows. Block dependent actions for that tick. On the next tick, re-read and re-plan under the lock with a usable clock. This supersedes the A4/A11 fallback to caller time on an unusable clock. It does not change the same-day rule for a valid earlier reading.
 - Lock not taken within `COMMIT_LOCK_TIMEOUT_S` (unchanged, 5 s): `deferred: settlement_deferred_commit_lock`, nothing written, no problem, no halt; the runner records a `settlement_deferred` event and retries next tick.
 - `commit_if_allowed` calls the lock-free kernel `_apply_settlements_locked` (no self-lock). Existing halts unchanged. `settled` event stays at-most-once; the ledger is the truth.
 - Tests: `tests/test_347_settlement_commit_lock.py` (cross-process holder handshake, same-PID second fd, wait-then-replan, halt added while waiting, clock/day boundary, runner defer then settle, killed holder, two settler processes -> one row, invalid lock timeouts).
@@ -2243,6 +2244,12 @@ Status: todo. Owner approved enqueue on 2026-11-17 (D2=A; after FJ, whose review
 - Scope: `src/calibration.py`, `src/calibration_ids.py` (optional `price_seen_before_forecast`, Task-BF-style old-row compatibility; inbox seal path writes explicit `false`), `src/reflector_proposals.py`, tests, `docs/M3_CALIBRATION.md`. No RiskGate/ledger/forecaster write logic/risk.toml/pins/config change; no new numeric threshold. Spec: [#240](https://github.com/ZackZhaii/polymarket-pod/issues/240).
 
 ## Latest
+
+- 2026-12-28 JST: Owner selected A for FH/#347. An unusable settlement clock must defer pending rows and block dependent actions for that tick. Re-plan on the next tick.
+- On dev `bf7bcb8`, two synthetic losses of USD 50 each straddled UTC midnight. The second write's final clock read either observed the new day or raised once.
+- With a valid read the next day's loss was USD 50 and RiskGate vetoed the hypothetical intent. With one exception it was USD 0 and the same evaluation allowed it. No intent was committed.
+- On #483 `d2a31db`, 63 joint and 188 lock/write-off tests passed. Isolated restart checks recovered only missing rows. Write-off clock gaps remain separate under KEY/HOLD.
+- Acceptance update only. FH stays first todo, claim null. The implementation still needs a visible claim, the new regression, independent review and integration. No change to FF, FJ, FK, thresholds or runtime.
 
 - 2026-11-25 JST: Non-author Codex reviewed #491 head `7bef260` and ran its 32 settlement/lock/day-boundary tests plus guard 12/12 offline. This integration candidate preserves that source/test content and the accepted FH -> FF -> FJ -> FK queue, but keeps FH todo with claim null and no active done_at until its remaining acceptance and integration are closed. The prior DSH branch done_at 2026-11-18T08:31:09Z remains history; no new claim/release, runtime or threshold approval is made. A6 can be checked on an offline combined candidate before #483 merges.
 
