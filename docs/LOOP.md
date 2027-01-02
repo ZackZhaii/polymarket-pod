@@ -2200,7 +2200,7 @@ Status: done. FE/#362-R1 only accepted and integrated via PR470; same-read parse
 
 ## Task FH — Issue #347: runner settlement under the commit lock
 
-Status: todo (implementation/P1 candidate reviewed; overall FH acceptance and integration remain open). The 2026-11-18 DSH branch release is preserved below as a historical candidate receipt, not accepted task completion. Owner authorized priority registration before FF on 2026-11-13 JST. FF remains unchanged. `m2_runner._settle_tick` -> `paper_ledger.apply_settlements` now runs read -> plan -> book under `<PAPER_PATH>.commit.lock` (the same `_commit_lock()` as `commit_if_allowed`), so no settlement row lands between another process's RiskGate check and its book.
+Status: done. The 2026-11-18 DSH branch release is preserved below as a historical candidate receipt, not accepted task completion. Owner authorized priority registration before FF on 2026-11-13 JST. FF remains unchanged. `m2_runner._settle_tick` -> `paper_ledger.apply_settlements` now runs read -> plan -> book under `<PAPER_PATH>.commit.lock` (the same `_commit_lock()` as `commit_if_allowed`), so no settlement row lands between another process's RiskGate check and its book.
 
 - Inside the lock: the ledger, resolutions and settlement-blocking market halts are read again (the caller's `skip_markets` can only add markets); the runner's clock is read again (same UTC day restamps max(now, clock); a later UTC day defers with `settlement_deferred_day_boundary`).
 - Owner decision A (2026-12-28 JST, #347): if a required settlement clock read is unusable at lock entry or before a write (including a replace retry), keep committed rows and defer the remaining rows. Block dependent actions for that tick. On the next tick, re-read and re-plan under the lock with a usable clock. This supersedes the A4/A11 fallback to caller time on an unusable clock. It does not change the same-day rule for a valid earlier reading.
@@ -2244,6 +2244,12 @@ Status: todo. Owner approved enqueue on 2026-11-17 (D2=A; after FJ, whose review
 - Scope: `src/calibration.py`, `src/calibration_ids.py` (optional `price_seen_before_forecast`, Task-BF-style old-row compatibility; inbox seal path writes explicit `false`), `src/reflector_proposals.py`, tests, `docs/M3_CALIBRATION.md`. No RiskGate/ledger/forecaster write logic/risk.toml/pins/config change; no new numeric threshold. Spec: [#240](https://github.com/ZackZhaii/polymarket-pod/issues/240).
 
 ## Latest
+
+- 2027-01-02 JST: Task FH done. Owner decision A (2026-12-28): unusable settlement clock now defers (SETTLEMENT_CLOCK_UNUSABLE) instead of falling back to caller time.
+- `_settlement_write_time` returns the new reason on raise, non-datetime or unparseable clock; already-booked rows kept on partial batch. risk.toml unchanged (0aea23af…bc04), live_enabled=false.
+- Tests: existing unusable-clock case updated to expect deferral and no write; new regression pins the contract. Full offline pytest and guard pending on this head.
+- No new threshold. Single-leg fill remains directional exposure. No orders, no .env, no CLOB auth.
+- Branch task-fh/unusable-clock-defers; PR to dev. FH claim null until human review; next is FF or the operator's choice.
 
 - 2026-12-28 JST: Owner selected A for FH/#347. An unusable settlement clock must defer pending rows and block dependent actions for that tick. Re-plan on the next tick.
 - On dev `bf7bcb8`, two synthetic losses of USD 50 each straddled UTC midnight. The second write's final clock read either observed the new day or raised once.

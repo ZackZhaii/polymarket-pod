@@ -337,6 +337,7 @@ def settlement_blocked_markets() -> frozenset[str]:
 
 SETTLEMENT_LOCK_UNAVAILABLE = "settlement_deferred_commit_lock"
 SETTLEMENT_DAY_BOUNDARY = "settlement_deferred_day_boundary"
+SETTLEMENT_CLOCK_UNUSABLE = "settlement_deferred_clock_unusable"
 
 
 class _SettlementDeferred(Exception):
@@ -356,7 +357,7 @@ def apply_settlements(now: str | None = None, *, skip_markets: frozenset[str] | 
       ``{"booked": [], "unsettled_closed_legs": [], "problems": [], "deferred": SETTLEMENT_LOCK_UNAVAILABLE}``;
     - ``clock`` (with ``now``) is read again inside the lock and is on a later UTC day than ``now``:
       ``deferred: SETTLEMENT_DAY_BOUNDARY`` (a row stamped with yesterday would leave today's daily loss short).
-      The same UTC day stamps the rows max(now, clock); an unusable clock keeps ``now`` (never later).
+      The same UTC day stamps the rows max(now, clock); an unusable clock defers with SETTLEMENT_CLOCK_UNUSABLE (owner decision A, 2026-12-28).
       Issue #486 (P1): the same check is repeated inside the kernel before every persisted write (and
       again under the write mutex), so a boundary crossed mid-batch keeps the rows already booked and
       defers the rest instead of stamping them with yesterday.
@@ -387,16 +388,19 @@ def apply_settlements(now: str | None = None, *, skip_markets: frozenset[str] | 
 
 
 def _settlement_write_time(now: str, clock: Callable[[], Any]) -> tuple[str, str | None]:
-    """Issue #347 spec A4: (the row stamp, None) = max(now, the clock) on now's UTC day; (now,
-    SETTLEMENT_DAY_BOUNDARY) when the clock is on a later UTC day. A clock that raises, is not an aware datetime,
-    or is behind ``now`` keeps ``now`` (spec A4/A11: never later than the caller, not a deferral reason)."""
+    """Issue #347 owner decision A (2026-12-28): (the row stamp, None) = max(now, the clock) on now's UTC day.
+    A later UTC day returns (now, SETTLEMENT_DAY_BOUNDARY). An unusable clock (raises, not an aware datetime,
+    or unparseable) returns (now, SETTLEMENT_CLOCK_UNUSABLE) so the caller defers remaining rows and blocks
+    dependent actions for this tick. A clock behind now keeps the caller's stamp (never later)."""
     base = parse_book_ts(now)
     try:
         later = clock()
-    except Exception:  # noqa: BLE001 - an unusable clock keeps the caller's time
-        return now, None
+    except Exception:  # noqa: BLE001 - an unusable clock defers (owner decision A)
+        return now, SETTLEMENT_CLOCK_UNUSABLE
     later = parse_book_ts(later) if isinstance(later, datetime) else None
-    if base is None or later is None or later <= base:
+    if later is None:
+        return now, SETTLEMENT_CLOCK_UNUSABLE
+    if base is None or later <= base:
         return now, None
     stamp = later.isoformat(timespec="milliseconds").replace("+00:00", "Z")
     if stamp[:10] != base.strftime("%Y-%m-%d"):
@@ -406,7 +410,7 @@ def _settlement_write_time(now: str, clock: Callable[[], Any]) -> tuple[str, str
 
 def _settlement_wall_clock() -> datetime | None:
     """Issue #486 (PR #486 P1): the wall clock the commit path feeds the kernel's per-write day recheck:
-    this module's ``utc_now``, parsed. None (an utc_now that does not parse) is an unusable clock, which
+    this module's ``utc_now``, parsed. None (an utc_now that does not parse) is an unusable clock, which now defers; previously it
     keeps the planned stamp per the #486 original rule — never a deferral reason by itself. Tests inject
     the boundary by patching ``paper_ledger.utc_now``; both reads (plan stamp and recheck) see it."""
     return parse_book_ts(utc_now())
@@ -428,7 +432,7 @@ def _apply_settlements_locked(now: str | None = None, *,
     loop head and again under the write mutex before each atomic replacement (``ledger_store.book(...,
     before_replace=...)``), so a boundary crossed after planning or between rows of one batch defers the
     remaining rows (``deferred: SETTLEMENT_DAY_BOUNDARY``, rows already booked kept, no problem, no halt)
-    instead of persisting a row stamped with yesterday. An unusable clock keeps the planned stamp (#486
+    instead of persisting a row stamped with yesterday. An unusable clock defers the remaining rows with SETTLEMENT_CLOCK_UNUSABLE (#347 owner decision A; #486
     original rule); the commit path passes ``_settlement_wall_clock`` so the same guard covers it.
     """
     from src import settlement
